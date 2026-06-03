@@ -336,9 +336,72 @@ fn bearer_token_from_header(header: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// Mutate `~/.claude/settings.json` in place: replace the seven hook
-/// entries ai-memory cares about; preserve every other hook the user
-/// has wired up to other tools.
+/// True when a `hooks.<event>` array element belongs to ai-memory.
+///
+/// Used to drop our previously-installed entries before re-adding
+/// them, so re-runs stay idempotent without clobbering the user's
+/// other hooks. Recognises both shapes we emit:
+///
+/// - **nested** (Claude Code / Codex / Gemini): the element is a group
+///   `{ "matcher": …, "hooks": [{ "type": "command", "command": … }] }`,
+/// - **flat** (Cursor): the element itself carries `command`.
+///
+/// Every command we render inlines the `AI_MEMORY_HOOK_URL=…` env
+/// prefix (see `render_shared`), so that marker is the reliable tell.
+fn is_ai_memory_hook_entry(entry: &serde_json::Value) -> bool {
+    fn command_is_ours(v: &serde_json::Value) -> bool {
+        v.get("command")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|c| c.contains("AI_MEMORY_HOOK_URL"))
+    }
+    if command_is_ours(entry) {
+        return true;
+    }
+    entry
+        .get("hooks")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|hooks| hooks.iter().any(command_is_ours))
+}
+
+/// Merge our per-event hook arrays into the user's existing `hooks`
+/// table by APPENDING our entries — after removing any ai-memory
+/// entries a prior install left behind.
+///
+/// This is the fix for the clobber bug: the old code did
+/// `hooks.insert(event, our_array)`, which REPLACED the user's entire
+/// array for any event we also use (`PreToolUse`, `SessionStart`, …),
+/// silently dropping unrelated hooks they had wired to other tools
+/// (e.g. a command-rewrite or session-state hook). We now preserve
+/// every non-ai-memory entry under the same event.
+///
+/// # Errors
+/// Returns an error if an existing `hooks.<event>` value is present
+/// but not a JSON array — we refuse to overwrite an unexpected shape.
+fn merge_hook_events(
+    hooks: &mut serde_json::Map<String, serde_json::Value>,
+    our_hooks: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    for (event, our_value) in our_hooks {
+        let our_entries = our_value
+            .as_array()
+            .cloned()
+            .unwrap_or_else(|| vec![our_value.clone()]);
+        let slot = hooks
+            .entry(event.clone())
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        let arr = slot.as_array_mut().with_context(|| {
+            format!("`hooks.{event}` exists but is not an array; refusing to overwrite it")
+        })?;
+        arr.retain(|existing| !is_ai_memory_hook_entry(existing));
+        arr.extend(our_entries);
+    }
+    Ok(())
+}
+
+/// Mutate `~/.claude/settings.json` in place: merge ai-memory's hook
+/// entries into the events it cares about; preserve every other hook
+/// the user has wired up to other tools (including under the same
+/// event).
 fn apply_to_claude_code_settings(
     hooks_dir: &Path,
     server_url: &str,
@@ -359,18 +422,18 @@ fn apply_to_claude_code_settings(
         .clone();
     let outcome = apply_atomic(&path, |existing| {
         mutate_json(existing, |root| {
-            // Get-or-create the top-level `hooks` table, then OVERLAY
-            // our seven event keys onto the user's table. Anything
-            // they had under a non-overlapping event name (e.g. a
-            // hand-written "Notification" hook) survives.
+            // Get-or-create the top-level `hooks` table, then MERGE
+            // our entries into each event we care about. The user's
+            // own hooks survive — both under events we don't touch
+            // (e.g. a hand-written "Notification" hook) AND under the
+            // same events (e.g. their command-rewrite "PreToolUse"),
+            // because `merge_hook_events` appends instead of replacing.
             let hooks = root
                 .entry("hooks")
                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
                 .as_object_mut()
                 .context("`hooks` is present in settings.json but not an object")?;
-            for (event, value) in &our_hooks {
-                hooks.insert(event.clone(), value.clone());
-            }
+            merge_hook_events(hooks, &our_hooks)?;
             Ok(())
         })
     })?;
@@ -475,9 +538,7 @@ fn merge_codex_hooks(
             // ignores unknown events but the file looks cleaner
             // without dead keys.
             hooks.remove("SessionEnd");
-            for (event, value) in &our_hooks {
-                hooks.insert(event.clone(), value.clone());
-            }
+            merge_hook_events(hooks, &our_hooks)?;
             Ok(())
         })
     })
@@ -552,9 +613,7 @@ fn merge_cursor_hooks(
                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
                 .as_object_mut()
                 .context("`hooks` is present in hooks.json but not an object")?;
-            for (event, value) in &our_hooks {
-                hooks.insert(event.clone(), value.clone());
-            }
+            merge_hook_events(hooks, &our_hooks)?;
             Ok(())
         })
     })
@@ -623,9 +682,7 @@ fn merge_gemini_hooks(
                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
                 .as_object_mut()
                 .context("`hooks` is present in settings.json but not an object")?;
-            for (event, value) in &our_hooks {
-                hooks.insert(event.clone(), value.clone());
-            }
+            merge_hook_events(hooks, &our_hooks)?;
             Ok(())
         })
     })
@@ -1628,6 +1685,122 @@ mod tests {
             apply: true,
             config_file: None,
         }
+    }
+
+    // ── merge_hook_events: the clobber-fix regression guard ──────────
+
+    fn obj(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    /// The bug this guards: installing ai-memory's hooks used to
+    /// REPLACE the user's whole array under a shared event
+    /// (`PreToolUse`, …), wiping unrelated hooks (rtk, context-mode,
+    /// …). The merge must APPEND ours and keep theirs.
+    #[test]
+    fn merge_preserves_user_hooks_under_shared_event() {
+        let mut hooks = obj(serde_json::json!({
+            "PreToolUse": [
+                { "matcher": "Bash",
+                  "hooks": [{ "type": "command", "command": "/usr/local/bin/rtk-rewrite.sh" }] }
+            ]
+        }));
+        let ours = obj(serde_json::json!({
+            "PreToolUse": [
+                { "matcher": "",
+                  "hooks": [{ "type": "command",
+                              "command": "AI_MEMORY_HOOK_URL=http://127.0.0.1:49374 /h/pre-tool-use.sh" }] }
+            ],
+            "SessionStart": [
+                { "matcher": "",
+                  "hooks": [{ "type": "command",
+                              "command": "AI_MEMORY_HOOK_URL=http://127.0.0.1:49374 /h/session-start.sh" }] }
+            ]
+        }));
+
+        merge_hook_events(&mut hooks, &ours).unwrap();
+
+        let pre = hooks["PreToolUse"].as_array().unwrap();
+        assert_eq!(
+            pre.len(),
+            2,
+            "user hook preserved + ai-memory hook appended"
+        );
+        assert!(
+            pre[0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("rtk-rewrite"),
+            "user's hook stays first"
+        );
+        assert!(is_ai_memory_hook_entry(&pre[1]), "ours is appended last");
+        assert_eq!(
+            hooks["SessionStart"].as_array().unwrap().len(),
+            1,
+            "event the user didn't have is created from scratch"
+        );
+    }
+
+    /// Re-running install is idempotent: our entry replaces the prior
+    /// ai-memory entry instead of stacking a duplicate, and the user's
+    /// hook is still untouched.
+    #[test]
+    fn merge_is_idempotent_and_keeps_user_hook() {
+        let mut hooks = obj(serde_json::json!({
+            "PreToolUse": [
+                { "matcher": "Bash",
+                  "hooks": [{ "type": "command", "command": "/usr/local/bin/rtk-rewrite.sh" }] }
+            ]
+        }));
+        let ours = obj(serde_json::json!({
+            "PreToolUse": [
+                { "matcher": "",
+                  "hooks": [{ "type": "command",
+                              "command": "AI_MEMORY_HOOK_URL=http://127.0.0.1:49374 /h/pre-tool-use.sh" }] }
+            ]
+        }));
+
+        merge_hook_events(&mut hooks, &ours).unwrap();
+        merge_hook_events(&mut hooks, &ours).unwrap();
+
+        let pre = hooks["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2, "no duplicate ai-memory entry on re-run");
+        assert_eq!(pre.iter().filter(|e| is_ai_memory_hook_entry(e)).count(), 1);
+        assert!(
+            pre[0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("rtk-rewrite")
+        );
+    }
+
+    /// Flat (Cursor) shape: the element itself carries `command`.
+    #[test]
+    fn detects_flat_cursor_entry() {
+        let ours = serde_json::json!({
+            "type": "command",
+            "command": "AI_MEMORY_HOOK_URL=http://x /h/s.sh",
+            "matcher": ""
+        });
+        assert!(is_ai_memory_hook_entry(&ours));
+        let theirs = serde_json::json!({
+            "type": "command", "command": "/usr/local/bin/other.sh", "matcher": ""
+        });
+        assert!(!is_ai_memory_hook_entry(&theirs));
+    }
+
+    /// A non-array existing value is refused rather than clobbered.
+    #[test]
+    fn merge_refuses_non_array_event() {
+        let mut hooks = obj(serde_json::json!({ "PreToolUse": "oops-not-an-array" }));
+        let ours = obj(serde_json::json!({
+            "PreToolUse": [
+                { "matcher": "",
+                  "hooks": [{ "type": "command", "command": "AI_MEMORY_HOOK_URL=x /h.sh" }] }
+            ]
+        }));
+        let err = merge_hook_events(&mut hooks, &ours).unwrap_err();
+        assert!(format!("{err:?}").contains("not an array"));
     }
 
     // ── P1.8 validate_as_user ────────────────────────────────────────
